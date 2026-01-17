@@ -1,0 +1,20 @@
+# Kubernetes API version for Service resources
+apiVersion: v1
+# Resource type - Service exposes pods to network traffic
+kind: Service
+metadata:
+  # Name of the service - used for DNS resolution within the cluster
+  name: order-service
+spec:
+  # Selector matches pods with the label app=order-service
+  selector:
+    app: order-service
+  ports:
+    # Port exposed by the service (cluster-internal)
+    - port: 4000
+      # Port on the pod where traffic is forwarded
+      targetPort: 4000
+  # NodePort exposes the service on each node's IP at a static port
+  # Accessible from outside the cluster via <NodeIP>:<NodePort>
+  type: NodePort
+

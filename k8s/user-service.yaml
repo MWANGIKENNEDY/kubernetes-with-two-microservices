@@ -1,0 +1,17 @@
+# Kubernetes API version for Service resources
+apiVersion: v1
+# Resource type - Service exposes pods to network traffic
+kind: Service
+metadata:
+  # Name of the service - used for DNS resolution within the cluster
+  name: user-service
+spec:
+  # Selector matches pods with the label app=user-service
+  selector:
+    app: user-service
+  ports:
+    # Port exposed by the service (cluster-internal)
+    - port: 4001
+      # Port on the pod where traffic is forwarded
+      targetPort: 4001
+  # Default type is ClusterIP - only accessible within the cluster

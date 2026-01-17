@@ -1,0 +1,197 @@
+---
+# Ansible Playbook: Provision Kubernetes Nodes
+# Use case: Setting up bare metal servers or VMs to run Kubernetes
+# Run with: ansible-playbook -i inventory/hosts.yml playbooks/provision-k8s-nodes.yml
+
+- name: Provision Kubernetes Worker Nodes
+  hosts: k8s_workers
+  become: yes
+
+  vars:
+    docker_version: "24.0.7"
+    kubernetes_version: "1.28.0"
+
+  tasks:
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+      when: ansible_os_family == "Debian"
+
+    - name: Install required packages
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Add Docker GPG key
+      apt_key:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        state: present
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+
+    - name: Install Docker
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+        state: present
+
+    - name: Start and enable Docker
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add Kubernetes GPG key
+      apt_key:
+        url: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+        state: present
+
+    - name: Add Kubernetes repository
+      apt_repository:
+        repo: "deb https://apt.kubernetes.io/ kubernetes-xenial main"
+        state: present
+
+    - name: Install Kubernetes components
+      apt:
+        name:
+          - kubelet
+          - kubeadm
+          - kubectl
+        state: present
+
+    - name: Hold Kubernetes packages at current version
+      dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop:
+        - kubelet
+        - kubeadm
+        - kubectl
+
+    - name: Disable swap
+      command: swapoff -a
+      when: ansible_swaptotal_mb > 0
+
+    - name: Remove swap from fstab
+      lineinfile:
+        path: /etc/fstab
+        regexp: "^.*swap.*$"
+        state: absent
+
+    - name: Configure firewall for Kubernetes
+      ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop:
+        - "6443" # Kubernetes API
+        - "10250" # Kubelet API
+        - "10251" # kube-scheduler
+        - "10252" # kube-controller-manager
+        - "30000:32767" # NodePort range
+
+    - name: Create Docker daemon config
+      copy:
+        content: |
+          {
+            "exec-opts": ["native.cgroupdriver=systemd"],
+            "log-driver": "json-file",
+            "log-opts": {
+              "max-size": "100m"
+            },
+            "storage-driver": "overlay2"
+          }
+        dest: /etc/docker/daemon.json
+      notify: Restart Docker
+
+  handlers:
+    - name: Restart Docker
+      systemd:
+        name: docker
+        state: restarted
+
+- name: Deploy Microservices with Docker Compose
+  hosts: app_servers
+  become: yes
+
+  vars:
+    app_dir: /opt/microservices
+    docker_username: "{{ lookup('env', 'DOCKER_USERNAME') }}"
+
+  tasks:
+    - name: Create application directory
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Copy docker-compose file
+      copy:
+        src: ../../docker-compose.yaml
+        dest: "{{ app_dir }}/docker-compose.yaml"
+
+    - name: Copy environment files
+      copy:
+        src: "{{ item.src }}"
+        dest: "{{ app_dir }}/{{ item.dest }}"
+      loop:
+        - { src: "../../user-service/.env", dest: "user-service.env" }
+        - { src: "../../order-service/.env", dest: "order-service.env" }
+
+    - name: Pull latest Docker images
+      docker_image:
+        name: "{{ docker_username }}/{{ item }}"
+        tag: latest
+        source: pull
+      loop:
+        - user-service
+        - order-service
+
+    - name: Start services with docker-compose
+      docker_compose:
+        project_src: "{{ app_dir }}"
+        state: present
+        pull: yes
+
+    - name: Wait for services to be healthy
+      uri:
+        url: "http://localhost:{{ item.port }}/health"
+        status_code: 200
+      register: result
+      until: result.status == 200
+      retries: 10
+      delay: 5
+      loop:
+        - { name: "user-service", port: 4001 }
+        - { name: "order-service", port: 4000 }
+
+    - name: Configure nginx reverse proxy
+      template:
+        src: ../templates/nginx.conf.j2
+        dest: /etc/nginx/sites-available/microservices
+      notify: Reload Nginx
+
+    - name: Enable nginx site
+      file:
+        src: /etc/nginx/sites-available/microservices
+        dest: /etc/nginx/sites-enabled/microservices
+        state: link
+      notify: Reload Nginx
+
+  handlers:
+    - name: Reload Nginx
+      systemd:
+        name: nginx
+        state: reloaded

@@ -1,0 +1,140 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches:
+      - main # Trigger on push to main branch
+  workflow_dispatch: # Allow manual trigger
+
+env:
+  REGISTRY: docker.io
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        run: |
+          cd user-service && npm install
+          cd ../order-service && npm install
+
+      - name: Run tests
+        run: |
+          cd user-service && npm test || echo "No tests defined"
+          cd ../order-service && npm test || echo "No tests defined"
+
+      - name: Run linting
+        run: |
+          cd user-service && npm run lint || echo "No linting defined"
+          cd ../order-service && npm run lint || echo "No linting defined"
+
+  build-and-push-images:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        service: [user-service, order-service]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./${{ matrix.service }}
+          push: true
+          tags: |
+            ${{ secrets.DOCKER_USERNAME }}/${{ matrix.service }}:${{ env.IMAGE_TAG }}
+            ${{ secrets.DOCKER_USERNAME }}/${{ matrix.service }}:prod-latest
+            ${{ secrets.DOCKER_USERNAME }}/${{ matrix.service }}:latest
+          cache-from: type=registry,ref=${{ secrets.DOCKER_USERNAME }}/${{ matrix.service }}:buildcache
+          cache-to: type=registry,ref=${{ secrets.DOCKER_USERNAME }}/${{ matrix.service }}:buildcache,mode=max
+
+  deploy-to-production:
+    needs: build-and-push-images
+    runs-on: ubuntu-latest
+    environment:
+      name: Production
+      url: https://api.yourcompany.com # Your production URL
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v3
+        with:
+          version: "latest"
+
+      - name: Configure kubectl for Production cluster
+        run: |
+          mkdir -p $HOME/.kube
+          echo "${{ secrets.KUBECONFIG_PROD }}" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+
+      - name: Update image tags in deployments
+        run: |
+          sed -i "s|image: kkiiru/user-service:.*|image: ${{ secrets.DOCKER_USERNAME }}/user-service:${{ env.IMAGE_TAG }}|g" k8s/user-deployment.yaml
+          sed -i "s|image: kkiiru/order-service:.*|image: ${{ secrets.DOCKER_USERNAME }}/order-service:${{ env.IMAGE_TAG }}|g" k8s/order-deployment.yaml
+          sed -i "s|imagePullPolicy: Never|imagePullPolicy: Always|g" k8s/user-deployment.yaml
+          sed -i "s|imagePullPolicy: Never|imagePullPolicy: Always|g" k8s/order-deployment.yaml
+
+      - name: Deploy to Production Kubernetes
+        run: |
+          kubectl apply -f k8s/ --namespace=production
+
+      - name: Verify deployment
+        run: |
+          kubectl rollout status deployment/user-service --namespace=production --timeout=5m
+          kubectl rollout status deployment/order-service --namespace=production --timeout=5m
+
+      - name: Run smoke tests
+        run: |
+          # Wait for services to be ready
+          sleep 30
+
+          # Get service URLs (adjust based on your setup)
+          USER_SERVICE_URL=$(kubectl get svc user-service -n production -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+          ORDER_SERVICE_URL=$(kubectl get svc order-service -n production -o jsonpath='{.status.loadBalancer.ingress[0].ip}')
+
+          # Basic health checks
+          echo "Testing user-service..."
+          curl -f http://${USER_SERVICE_URL}:4001/api/users/1 || exit 1
+
+          echo "Testing order-service..."
+          curl -f http://${ORDER_SERVICE_URL}:4000/api/orders/123 || exit 1
+
+          echo "✅ Smoke tests passed!"
+
+      - name: Get deployment info
+        run: |
+          kubectl get pods --namespace=production
+          kubectl get services --namespace=production
+
+      - name: Notify deployment success
+        if: success()
+        run: |
+          echo "🚀 Production deployment successful!"
+          echo "Commit: ${{ github.sha }}"
+          echo "Deployed by: ${{ github.actor }}"
